@@ -7,7 +7,9 @@
 
 static const char *const kFieldLabels[FIELD_COUNT] = {
     "Temperature",
+    "Temperature Anomaly",
     "Pressure",
+    "Pressure Perturbation",
     "Relative Humidity",
     "Dew Point",
     "Water Vapor",
@@ -33,6 +35,8 @@ typedef struct SimViewSettings {
     bool showTerrain;
     bool showWireframe;
     bool showWindArrows;
+    bool showCloudVolume;
+    bool showRainShafts;
     bool paused;
     bool showUI;
     float terrainAlpha;
@@ -89,7 +93,7 @@ static const Color kDivergingStops[] = {
 static float BaseSeaLevelTemp(float simSeconds) {
     float dayProgress = fmodf(simSeconds, DAY_SECONDS) / DAY_SECONDS;
     float solar = fmaxf(0.0f, sinf(TAU * (dayProgress - 0.25f)));
-    return 6.0f + 15.0f * solar;
+    return 8.0f + 17.0f * solar;
 }
 
 static float BasePressureAtAltitude(float altitudeMeters) {
@@ -264,7 +268,9 @@ static float VirtualPotentialTemperature(float thetaK, float qv, float qc, float
 
 static float BaseRelativeHumidityProfile(const AtmosphereSim *sim, const AtmosForcing *forcing, int y) {
     float altNorm = Clamp(((float)y + 0.5f) / (float)sim->ny, 0.0f, 1.0f);
-    return Clamp(forcing->humidityTarget + 0.16f * (1.0f - altNorm) - 0.10f * altNorm, 0.32f, 0.98f);
+    float lowLevelMoisture = 0.28f * expf(-altNorm * 3.5f);
+    float midLevelMoisture = 0.08f * expf(-powf((altNorm - 0.42f) / 0.22f, 2.0f));
+    return Clamp(forcing->humidityTarget + lowLevelMoisture + midLevelMoisture - 0.08f * altNorm, 0.45f, 0.995f);
 }
 
 static float CellBuoyancy(const AtmosphereSim *sim, int y, float thetaK, float qv, float qc, float qr) {
@@ -383,6 +389,7 @@ static void SanitizeState(AtmosphereSim *sim) {
 
 void DestroySim(AtmosphereSim *sim) {
     if (sim->terrainModel.meshCount > 0) UnloadModel(sim->terrainModel);
+    if (sim->terrainWallModel.meshCount > 0) UnloadModel(sim->terrainWallModel);
     if (sim->horizontalSliceModel.meshCount > 0) UnloadModel(sim->horizontalSliceModel);
     if (sim->verticalSliceModelX.meshCount > 0) UnloadModel(sim->verticalSliceModelX);
     if (sim->verticalSliceModelZ.meshCount > 0) UnloadModel(sim->verticalSliceModelZ);
@@ -567,6 +574,8 @@ static SimViewSettings CaptureSimViewSettings(const AtmosphereSim *sim) {
         .showTerrain = sim->showTerrain,
         .showWireframe = sim->showWireframe,
         .showWindArrows = sim->showWindArrows,
+        .showCloudVolume = sim->showCloudVolume,
+        .showRainShafts = sim->showRainShafts,
         .paused = sim->paused,
         .showUI = sim->showUI,
         .terrainAlpha = sim->terrainAlpha,
@@ -585,6 +594,8 @@ static void RestoreSimViewSettings(AtmosphereSim *sim, const SimViewSettings *se
     sim->showTerrain = settings->showTerrain;
     sim->showWireframe = settings->showWireframe;
     sim->showWindArrows = settings->showWindArrows;
+    sim->showCloudVolume = settings->showCloudVolume;
+    sim->showRainShafts = settings->showRainShafts;
     sim->paused = settings->paused;
     sim->showUI = settings->showUI;
     sim->terrainAlpha = settings->terrainAlpha;
@@ -605,7 +616,7 @@ static AtmosForcing UpdateForcingInputs(AtmosphereSim *sim) {
 
     AtmosForcing forcing = {
         .solar = solar,
-        .humidityTarget = 0.46f + 0.18f * (1.0f - solar),
+        .humidityTarget = 0.58f + 0.18f * (1.0f - solar),
         .synopticU = cosf(synopticDir) * synopticSpeed,
         .synopticV = sinf(synopticDir) * synopticSpeed * 0.75f,
         .sunDir = sunDir
@@ -623,7 +634,12 @@ static void InitBackgroundAtmosphere(AtmosphereSim *sim, const AtmosForcing *for
 
     for (int y = 0; y < sim->ny; y++) {
         float altitude = CellAltitudeMeters(sim, y);
-        float baseTemp = seaLevelTemp - 0.0064f * altitude;
+        float lowerDepth = fminf(altitude, 1400.0f);
+        float upperDepth = fmaxf(altitude - 1400.0f, 0.0f);
+        float baseTemp = seaLevelTemp - 0.0076f * lowerDepth - 0.0054f * upperDepth;
+        if (altitude > 3000.0f) {
+            baseTemp += (altitude - 3000.0f) * 0.0012f;
+        }
         float basePressure = BasePressureAtAltitude(altitude);
         float baseRh = BaseRelativeHumidityProfile(sim, forcing, y);
 
@@ -667,21 +683,21 @@ static void UpdateLandSurfaceState(AtmosphereSim *sim, const AtmosForcing *forci
             float ridge = ColumnRidgeFactor(sim, column);
             Vector3 normal = Vector3Normalize((Vector3) { -sim->columnDx[column], 1.0f, -sim->columnDz[column] });
             float exposure = fmaxf(0.0f, Vector3DotProduct(normal, forcing->sunDir));
-            float rainInput = sim->surfaceRain[column] * dt * 0.00022f;
-            float evapLoss = dt * (0.00003f + 0.00008f * forcing->solar) * (0.35f + 0.65f * exposure);
+            float rainInput = sim->surfaceRain[column] * dt * 0.00036f;
+            float evapLoss = dt * (0.00002f + 0.00006f * forcing->solar) * (0.26f + 0.74f * exposure);
             float retention = Clamp(0.18f + 0.52f * valley + 0.16f * (1.0f - terrainNorm), 0.08f, 1.0f);
             float eqTemp = seaLevelTemp - 0.0061f * terrainAlt +
-                           forcing->solar * exposure * 9.5f -
-                           ridge * 1.5f -
-                           valley * (1.0f - forcing->solar) * 1.1f -
-                           sim->surfaceWetness[column] * 2.0f;
+                           forcing->solar * exposure * 14.0f -
+                           ridge * 1.8f -
+                           valley * (1.0f - forcing->solar) * 1.4f -
+                           sim->surfaceWetness[column] * 3.1f;
 
             sim->surfaceWetness[column] = Clamp(sim->surfaceWetness[column] +
                                                 (retention - sim->surfaceWetness[column]) * dt * 0.00004f +
                                                 rainInput - evapLoss,
                                                 0.04f,
                                                 1.0f);
-            sim->surfaceTemp[column] = Lerp(sim->surfaceTemp[column], eqTemp, Clamp(dt / 900.0f, 0.0f, 0.25f));
+            sim->surfaceTemp[column] = Lerp(sim->surfaceTemp[column], eqTemp, Clamp(dt / 320.0f, 0.0f, 0.55f));
         }
     }
 }
@@ -702,7 +718,7 @@ static void ApplySurfaceFluxes(AtmosphereSim *sim, const AtmosForcing *forcing, 
             float slopeDirX = (gradLen > 0.0001f) ? gradX / gradLen : 0.0f;
             float slopeDirZ = (gradLen > 0.0001f) ? gradZ / gradLen : 0.0f;
 
-            for (int layer = 0; layer < 3; layer++) {
+            for (int layer = 0; layer < 4; layer++) {
                 int y = y0 + layer;
                 if (y >= sim->ny || !IsFluidCell(sim, x, y, z)) break;
 
@@ -711,15 +727,18 @@ static void ApplySurfaceFluxes(AtmosphereSim *sim, const AtmosForcing *forcing, 
                 float thetaScale = powf(REF_PRESSURE_HPA / fmaxf(pressure, 1.0f), DRY_AIR_KAPPA);
                 float weight = expf(-(float)layer * 0.8f);
                 float airRh = RelativeHumidity(sim->temp[i], sim->pressure[i], sim->qv[i]) * 0.01f;
-                float sensible = 0.0011f * (sim->surfaceTemp[column] - sim->temp[i]) * weight;
-                float evapFlux = 0.0000045f * sim->surfaceWetness[column] * fmaxf(0.0f, 1.0f - airRh) * weight;
+                float sensible = 0.0048f * (sim->surfaceTemp[column] - sim->temp[i]) * weight;
+                float evapFlux = 0.0000200f * sim->surfaceWetness[column] * fmaxf(0.0f, 1.0f - airRh) * weight;
 
                 sim->theta[i] += sensible * thetaScale * dt;
                 sim->qv[i] = fmaxf(0.0f, sim->qv[i] + evapFlux * dt);
             }
 
             float thermalExcess = sim->surfaceTemp[column] - sim->temp[AtmosIndex(sim, x, y0, z)];
-            float upslopeAccel = 0.0009f * thermalExcess * slopeMag;
+            float upslopeAccel = 0.0048f * thermalExcess * slopeMag;
+            float synopticUpslope = fmaxf(0.0f, forcing->synopticU * slopeDirX + forcing->synopticV * slopeDirZ);
+            float orographicLift = synopticUpslope * slopeMag * 0.075f;
+            float thermalPlume = fmaxf(thermalExcess, 0.0f) * (0.08f + 0.18f * sim->surfaceWetness[column] + 0.10f * ColumnValleyFactor(sim, column));
             float drag = 1.0f / (1.0f + dt * (0.035f + slopeMag * 0.14f));
 
             if (x >= 0 && x < sim->nx + 1) {
@@ -734,6 +753,37 @@ static void ApplySurfaceFluxes(AtmosphereSim *sim, const AtmosForcing *forcing, 
             }
             if (z + 1 < sim->nz) {
                 sim->vFace[VIndex(sim, x, y0, z + 1)] += slopeDirZ * upslopeAccel * dt;
+            }
+
+            if (y0 + 1 <= sim->ny) {
+                sim->wFace[WIndex(sim, x, y0 + 1, z)] += (thermalPlume * slopeMag + orographicLift) * dt;
+            }
+
+            for (int layer = 0; layer < 6; layer++) {
+                int y = y0 + layer;
+                if (y >= sim->ny || !IsFluidCell(sim, x, y, z)) break;
+                int i = AtmosIndex(sim, x, y, z);
+                float liftWeight = expf(-(float)layer * 0.7f);
+                float airRh = RelativeHumidity(sim->temp[i], sim->pressure[i], sim->qv[i]) * 0.01f;
+                float moistureSource = sim->surfaceWetness[column] * (0.0000035f + synopticUpslope * 0.0000032f) * liftWeight * dt;
+                sim->qv[i] += moistureSource;
+
+                if (layer <= 2) {
+                    sim->theta[i] += fmaxf(thermalExcess, 0.0f) * 0.0013f * liftWeight * dt;
+                }
+
+                if (synopticUpslope > 0.4f && airRh > 0.84f) {
+                    float pressure = PressureAtCell(sim, y, i);
+                    float temp = TemperatureFromPotentialTemperature(sim->theta[i], pressure);
+                    float forcedCondense = (airRh - 0.84f) * synopticUpslope * fmaxf(slopeMag, 0.02f) * 0.000010f * liftWeight * dt;
+                    forcedCondense = fminf(forcedCondense, sim->qv[i] * 0.18f);
+                    if (forcedCondense > 0.0f) {
+                        sim->qv[i] -= forcedCondense;
+                        sim->qc[i] += forcedCondense;
+                        temp += (LATENT_HEAT_VAPORIZATION / SPECIFIC_HEAT_AIR) * forcedCondense;
+                        sim->theta[i] = PotentialTemperatureFromTemp(temp, pressure);
+                    }
+                }
             }
         }
     }
@@ -985,6 +1035,41 @@ static void ApplyMicrophysics(AtmosphereSim *sim, float dt) {
     }
 
     SwapFields(&sim->qr, &sim->qrNext);
+
+    memset(sim->qcNext, 0, (size_t)sim->cells3D * sizeof(float));
+    float diffuseBlend = Clamp(CLOUD_DIFFUSION * dt, 0.0f, 0.20f);
+    for (int z = 0; z < sim->nz; z++) {
+        for (int y = 0; y < sim->ny; y++) {
+            for (int x = 0; x < sim->nx; x++) {
+                int index = AtmosIndex(sim, x, y, z);
+                if (!IsFluidCell(sim, x, y, z)) {
+                    sim->qcNext[index] = 0.0f;
+                    continue;
+                }
+
+                float neighborSum = sim->qc[index];
+                float neighborCount = 1.0f;
+                static const int offsets[6][3] = {
+                    { -1, 0, 0 }, { 1, 0, 0 },
+                    { 0, -1, 0 }, { 0, 1, 0 },
+                    { 0, 0, -1 }, { 0, 0, 1 }
+                };
+
+                for (int n = 0; n < 6; n++) {
+                    int nx = x + offsets[n][0];
+                    int ny = y + offsets[n][1];
+                    int nz = z + offsets[n][2];
+                    if (!FluidCellValid(sim, nx, ny, nz)) continue;
+                    neighborSum += sim->qc[AtmosIndex(sim, nx, ny, nz)];
+                    neighborCount += 1.0f;
+                }
+
+                float meanCloud = neighborSum / neighborCount;
+                sim->qcNext[index] = Lerp(sim->qc[index], meanCloud, diffuseBlend);
+            }
+        }
+    }
+    SwapFields(&sim->qc, &sim->qcNext);
 
     for (int column = 0; column < sim->cells2D; column++) {
         float rainRate = Clamp(sim->surfaceRainScratch[column], 0.0f, 180.0f);
@@ -1356,7 +1441,7 @@ static void UpdateStats(AtmosphereSim *sim) {
             continue;
         }
 
-        if (mode == FIELD_VERTICAL_WIND || mode == FIELD_BUOYANCY) {
+        if (mode == FIELD_TEMPERATURE_ANOMALY || mode == FIELD_PRESSURE_PERTURBATION || mode == FIELD_VERTICAL_WIND || mode == FIELD_BUOYANCY) {
             float maxAbs = fmaxf(fabsf(minValue), fabsf(maxValue));
             float pad = fmaxf(maxAbs * 0.08f, 0.02f);
             sim->fieldDisplayMin[mode] = -(maxAbs + pad);
@@ -1432,12 +1517,12 @@ static void InitializeAtmosphereState(AtmosphereSim *sim) {
             float exposure = fmaxf(0.0f, Vector3DotProduct(normal, forcing.sunDir));
 
             sim->surfaceTemp[column] = Clamp(seaLevelTemp - 0.0062f * terrainAlt +
-                                             forcing.solar * exposure * 8.5f -
-                                             ridge * 1.4f -
-                                             valley * (1.0f - forcing.solar) * 1.0f,
+                                             forcing.solar * exposure * 10.5f -
+                                             ridge * 1.6f -
+                                             valley * (1.0f - forcing.solar) * 1.2f,
                                              -28.0f,
                                              32.0f);
-            sim->surfaceWetness[column] = Clamp(0.20f + 0.52f * valley + 0.16f * (1.0f - terrainNorm), 0.06f, 1.0f);
+            sim->surfaceWetness[column] = Clamp(0.42f + 0.34f * valley + 0.10f * (1.0f - terrainNorm), 0.18f, 1.0f);
         }
     }
 
@@ -1451,15 +1536,15 @@ static void InitializeAtmosphereState(AtmosphereSim *sim) {
                 float layerAboveGround = (float)(y - sim->groundLayer[column]);
                 float boundary = expf(-0.45f * fmaxf(layerAboveGround - 1.0f, 0.0f));
                 float altNorm = Clamp(CellAltitudeMeters(sim, y) / sim->topMeters, 0.0f, 1.0f);
-                float perturb = (NoiseCoord((float)x * 0.23f, (float)y * 0.19f, (float)z * 0.17f + (float)sim->terrainGen.seed * 0.001f) - 0.5f) * 0.9f;
+                float perturb = (NoiseCoord((float)x * 0.05f, (float)y * 0.05f, (float)z * 0.05f + (float)sim->terrainGen.seed * 0.001f) - 0.5f) * 0.16f;
                 float pressure = sim->basePressure[y];
                 float temp = sim->baseTemp[y] +
-                             boundary * (sim->surfaceTemp[column] - sim->baseTemp[y]) * 0.18f +
-                             perturb * (0.7f - 0.3f * altNorm);
+                             boundary * (sim->surfaceTemp[column] - sim->baseTemp[y]) * 0.26f +
+                             perturb * (0.32f - 0.10f * altNorm);
                 float qsat = SaturationMixingRatio(temp, pressure);
-                float rh = Clamp(0.68f + 0.18f * sim->surfaceWetness[column] * boundary - 0.12f * altNorm + perturb * 0.04f,
-                                 0.32f,
-                                 0.96f);
+                float rh = Clamp(0.84f + 0.12f * sim->surfaceWetness[column] * boundary + 0.08f * expf(-powf((altNorm - 0.32f) / 0.18f, 2.0f)) - 0.08f * altNorm + perturb * 0.015f,
+                                 0.55f,
+                                 0.998f);
 
                 sim->theta[index] = PotentialTemperatureFromTemp(temp, pressure);
                 sim->qv[index] = qsat * rh;
@@ -1522,15 +1607,17 @@ void ResetAtmosphere(AtmosphereSim *sim) {
     sim->prevailingU = 7.5f;
     sim->prevailingV = 2.5f;
     sim->terrainAlpha = 1.0f;
-    sim->fieldMode = FIELD_TEMPERATURE;
+    sim->fieldMode = FIELD_CLOUD;
     sim->verticalAxis = SLICE_Z;
-    sim->horizontalLayer = sim->ny / 2;
+    sim->horizontalLayer = sim->ny / 6;
     sim->verticalSlice = sim->nz / 2;
     sim->showHorizontalSlice = true;
     sim->showVerticalSlice = true;
     sim->showTerrain = true;
     sim->showWireframe = false;
     sim->showWindArrows = true;
+    sim->showCloudVolume = true;
+    sim->showRainShafts = true;
     sim->paused = false;
     sim->showUI = true;
     sim->simAccumulatorSeconds = 0.0f;
@@ -1572,7 +1659,9 @@ void UpdateAtmosphere(AtmosphereSim *sim, float frameDt) {
 static const char *FieldName(FieldMode mode) {
     switch (mode) {
         case FIELD_TEMPERATURE: return "Temperature";
+        case FIELD_TEMPERATURE_ANOMALY: return "Temperature Anomaly";
         case FIELD_PRESSURE: return "Pressure";
+        case FIELD_PRESSURE_PERTURBATION: return "Pressure Perturbation";
         case FIELD_REL_HUMIDITY: return "Relative Humidity";
         case FIELD_DEWPOINT: return "Dew Point";
         case FIELD_VAPOR: return "Water Vapor";
@@ -1588,7 +1677,9 @@ static const char *FieldName(FieldMode mode) {
 static const char *FieldUnits(FieldMode mode) {
     switch (mode) {
         case FIELD_TEMPERATURE: return "deg C";
+        case FIELD_TEMPERATURE_ANOMALY: return "deg C";
         case FIELD_PRESSURE: return "hPa";
+        case FIELD_PRESSURE_PERTURBATION: return "hPa";
         case FIELD_REL_HUMIDITY: return "%";
         case FIELD_DEWPOINT: return "deg C";
         case FIELD_VAPOR: return "g/kg";
@@ -1604,7 +1695,9 @@ static const char *FieldUnits(FieldMode mode) {
 static void FieldRange(FieldMode mode, float *outMin, float *outMax) {
     switch (mode) {
         case FIELD_TEMPERATURE: *outMin = -35.0f; *outMax = 25.0f; break;
+        case FIELD_TEMPERATURE_ANOMALY: *outMin = -6.0f; *outMax = 6.0f; break;
         case FIELD_PRESSURE: *outMin = 560.0f; *outMax = 1015.0f; break;
+        case FIELD_PRESSURE_PERTURBATION: *outMin = -8.0f; *outMax = 8.0f; break;
         case FIELD_REL_HUMIDITY: *outMin = 0.0f; *outMax = 100.0f; break;
         case FIELD_DEWPOINT: *outMin = -35.0f; *outMax = 18.0f; break;
         case FIELD_VAPOR: *outMin = 0.0f; *outMax = 14.0f; break;
@@ -1634,7 +1727,9 @@ static float FieldDisplayValue(const AtmosphereSim *sim, int x, int y, int z, Fi
     int i = AtmosIndex(sim, x, y, z);
     switch (mode) {
         case FIELD_TEMPERATURE: return sim->temp[i];
+        case FIELD_TEMPERATURE_ANOMALY: return sim->temp[i] - sim->baseTemp[y];
         case FIELD_PRESSURE: return sim->pressure[i];
+        case FIELD_PRESSURE_PERTURBATION: return sim->pressure[i] - sim->basePressure[y];
         case FIELD_REL_HUMIDITY: return RelativeHumidity(sim->temp[i], sim->pressure[i], sim->qv[i]);
         case FIELD_DEWPOINT: return DewPointC(sim->pressure[i], sim->qv[i]);
         case FIELD_VAPOR: return sim->qv[i] * 1000.0f;
@@ -1658,9 +1753,13 @@ static float FieldDisplaySample(const AtmosphereSim *sim, float x, float y, floa
     float w = SampleAtmosField(sim, sim->w, x, y, z);
     float buoyancy = SampleAtmosField(sim, sim->buoyancy, x, y, z);
 
+    int yCell = Clamp((int)lroundf(y), 0, sim->ny - 1);
+
     switch (mode) {
         case FIELD_TEMPERATURE: return temp;
+        case FIELD_TEMPERATURE_ANOMALY: return temp - sim->baseTemp[yCell];
         case FIELD_PRESSURE: return pressure;
+        case FIELD_PRESSURE_PERTURBATION: return pressure - sim->basePressure[yCell];
         case FIELD_REL_HUMIDITY: return RelativeHumidity(temp, pressure, vapor);
         case FIELD_DEWPOINT: return DewPointC(pressure, vapor);
         case FIELD_VAPOR: return vapor * 1000.0f;
@@ -1684,8 +1783,12 @@ static Color FieldColorFromValue(const AtmosphereSim *sim, FieldMode mode, float
     switch (mode) {
         case FIELD_TEMPERATURE:
             return RampColor(t, kSpectralStops, (int)(sizeof(kSpectralStops) / sizeof(kSpectralStops[0])));
+        case FIELD_TEMPERATURE_ANOMALY:
+            return RampColor(t, kDivergingStops, (int)(sizeof(kDivergingStops) / sizeof(kDivergingStops[0])));
         case FIELD_PRESSURE:
             return RampColor(t, kSpectralStops, (int)(sizeof(kSpectralStops) / sizeof(kSpectralStops[0])));
+        case FIELD_PRESSURE_PERTURBATION:
+            return RampColor(t, kDivergingStops, (int)(sizeof(kDivergingStops) / sizeof(kDivergingStops[0])));
         case FIELD_REL_HUMIDITY:
             return RampColor(t, kHumidityStops, (int)(sizeof(kHumidityStops) / sizeof(kHumidityStops[0])));
         case FIELD_DEWPOINT:
@@ -1712,6 +1815,115 @@ static Color TerrainSliceColor(float terrainAlt, const AtmosphereSim *sim) {
     if (hNorm > 0.80f) return (Color) { 205, 210, 216, 255 };
     if (hNorm > 0.52f) return (Color) { 142, 126, 106, 255 };
     return (Color) { 89, 104, 74, 255 };
+}
+
+static float SmoothedCloudSample(const AtmosphereSim *sim, float x, float y, float z) {
+    float center = SampleAtmosField(sim, sim->qc, x, y, z);
+    float sideX0 = SampleAtmosField(sim, sim->qc, x - 0.8f, y, z);
+    float sideX1 = SampleAtmosField(sim, sim->qc, x + 0.8f, y, z);
+    float sideY0 = SampleAtmosField(sim, sim->qc, x, y - 0.6f, z);
+    float sideY1 = SampleAtmosField(sim, sim->qc, x, y + 0.6f, z);
+    float sideZ0 = SampleAtmosField(sim, sim->qc, x, y, z - 0.8f);
+    float sideZ1 = SampleAtmosField(sim, sim->qc, x, y, z + 0.8f);
+    return (center * 0.40f + (sideX0 + sideX1 + sideY0 + sideY1 + sideZ0 + sideZ1) * 0.10f);
+}
+
+static void DrawCloudVolume(const AtmosphereSim *sim, Camera camera) {
+    int stepX = 2;
+    int stepZ = 2;
+    int stepY = 1;
+    float cellWorldY = WorldYFromMeters(sim->dyMeters);
+    float drawRadius = fmaxf(sim->worldWidth, sim->worldDepth) * 0.62f;
+    float drawRadius2 = drawRadius * drawRadius;
+
+    for (int y = 0; y < sim->ny; y += stepY) {
+        for (int z = 0; z < sim->nz; z += stepZ) {
+            for (int x = 0; x < sim->nx; x += stepX) {
+                if (!IsFluidCell(sim, x, y, z)) continue;
+
+                float sampleX = (float)x + 0.5f;
+                float sampleY = (float)y + 0.5f;
+                float sampleZ = (float)z + 0.5f;
+                float qc = SmoothedCloudSample(sim, sampleX, sampleY, sampleZ);
+                float qr = SampleAtmosField(sim, sim->qr, sampleX, sampleY, sampleZ);
+                float w = SampleAtmosField(sim, sim->w, sampleX, sampleY, sampleZ);
+                if (qc < 0.00006f && qr < 0.00004f) continue;
+
+                Vector3 pos = {
+                    sampleX * sim->dxWorld,
+                    WorldYFromMeters(CellAltitudeMeters(sim, y)),
+                    sampleZ * sim->dzWorld
+                };
+                float dx = pos.x - camera.position.x;
+                float dy = pos.y - camera.position.y;
+                float dz = pos.z - camera.position.z;
+                float dist2 = dx * dx + dy * dy + dz * dz;
+                if (dist2 > drawRadius2) continue;
+
+                float cloudAlpha = Clamp(qc * 5200.0f + qr * 1800.0f, 0.05f, 0.62f);
+                float verticalTint = Clamp(w * 0.10f, -0.12f, 0.12f);
+                Color base = { 236, 240, 248, 255 };
+                Color shaded = { 132, 142, 156, 255 };
+                Color lifted = { 248, 250, 255, 255 };
+                Color cloud = LerpColor(base, shaded, Clamp(qr * 900.0f, 0.0f, 0.65f));
+                cloud = LerpColor(cloud, lifted, fmaxf(verticalTint, 0.0f));
+                cloud.a = (unsigned char)(255.0f * cloudAlpha);
+
+                Vector3 size = {
+                    sim->dxWorld * (0.95f + qc * 900.0f) * (float)stepX,
+                    cellWorldY * (0.85f + qc * 800.0f),
+                    sim->dzWorld * (0.95f + qc * 900.0f) * (float)stepZ
+                };
+                DrawCubeV(pos, size, cloud);
+
+                if (w > 0.6f && qc > 0.00010f) {
+                    Color updraft = { 255, 246, 210, (unsigned char)(100 + Clamp(w * 18.0f, 0.0f, 90.0f)) };
+                    DrawLine3D((Vector3){ pos.x, pos.y - cellWorldY * 0.25f, pos.z },
+                               (Vector3){ pos.x, pos.y + cellWorldY * (0.4f + w * 0.16f), pos.z },
+                               updraft);
+                }
+            }
+        }
+    }
+}
+
+static void DrawRainShafts(const AtmosphereSim *sim, Camera camera) {
+    int stepX = 2;
+    int stepZ = 2;
+    int stepY = 2;
+    float drawRadius = fmaxf(sim->worldWidth, sim->worldDepth) * 0.62f;
+    float drawRadius2 = drawRadius * drawRadius;
+
+    for (int y = sim->ny - 1; y >= 0; y -= stepY) {
+        for (int z = 0; z < sim->nz; z += stepZ) {
+            for (int x = 0; x < sim->nx; x += stepX) {
+                if (!IsFluidCell(sim, x, y, z)) continue;
+
+                float sampleX = (float)x + 0.5f;
+                float sampleY = (float)y + 0.5f;
+                float sampleZ = (float)z + 0.5f;
+                float rain = SampleAtmosField(sim, sim->qr, sampleX, sampleY, sampleZ);
+                if (rain < 0.00006f) continue;
+
+                Vector3 start = {
+                    sampleX * sim->dxWorld,
+                    WorldYFromMeters(CellAltitudeMeters(sim, y)),
+                    sampleZ * sim->dzWorld
+                };
+                float dx = start.x - camera.position.x;
+                float dy = start.y - camera.position.y;
+                float dz = start.z - camera.position.z;
+                float dist2 = dx * dx + dy * dy + dz * dz;
+                if (dist2 > drawRadius2) continue;
+
+                float fallLength = WorldYFromMeters(sim->dyMeters * (1.4f + rain * 3200.0f));
+                Color streak = { 92, 150, 235, (unsigned char)(90 + Clamp(rain * 180000.0f, 0.0f, 130.0f)) };
+                DrawLine3D(start,
+                           (Vector3){ start.x, start.y - fallLength, start.z },
+                           streak);
+            }
+        }
+    }
 }
 
 static void UpdateHorizontalSliceTexture(AtmosphereSim *sim) {
@@ -1938,8 +2150,14 @@ static void DrawWindArrowsOnVerticalSlice(const AtmosphereSim *sim) {
 }
 
 void DrawSlices3D(const AtmosphereSim *sim, Camera camera) {
-    (void)camera;
     rlDisableBackfaceCulling();
+
+    if (sim->showCloudVolume) {
+        DrawCloudVolume(sim, camera);
+    }
+    if (sim->showRainShafts) {
+        DrawRainShafts(sim, camera);
+    }
 
     if (sim->showHorizontalSlice) {
         float y = WorldYFromMeters(CellAltitudeMeters(sim, sim->horizontalLayer));
@@ -2030,7 +2248,7 @@ bool DrawImGuiControls(AtmosphereSim *sim) {
                                  ImGuiWindowFlags_NoSavedSettings;
 
         if (igBegin("##ShowControls", NULL, flags)) {
-            if (igButton("Show Controls", ImVec2Make(toggleRect.width - 18.0f, 0.0f))) sim->showUI = true;
+            if (igButton("Show UI", ImVec2Make(toggleRect.width - 18.0f, 0.0f))) sim->showUI = true;
         }
         igEnd();
         return false;
@@ -2067,6 +2285,8 @@ bool DrawImGuiControls(AtmosphereSim *sim) {
                     igCheckbox("Show terrain", &sim->showTerrain);
                     igCheckbox("Wireframe terrain", &sim->showWireframe);
                     igCheckbox("Show wind vectors", &sim->showWindArrows);
+                    igCheckbox("Render cloud volume", &sim->showCloudVolume);
+                    igCheckbox("Render rain shafts", &sim->showRainShafts);
                     igBeginDisabled(!sim->showTerrain);
                     DrawLabeledSliderFloat("Terrain opacity", "##TerrainOpacity", &sim->terrainAlpha, 0.05f, 1.0f, "%.2f");
                     igEndDisabled();
@@ -2091,6 +2311,8 @@ bool DrawImGuiControls(AtmosphereSim *sim) {
                     igSeparatorText("Solver Update");
                     DrawLabeledSliderFloat("Time scale", "##TimeScale", &sim->timeScale, 30.0f, 1200.0f, "%.0fx");
                     igTextWrapped("The atmosphere now advances by timestep integration: surface fluxes, momentum and scalar advection, warm-rain microphysics, pressure projection, and terrain boundary handling.");
+                    igTextWrapped("Use Temperature Anomaly, Pressure Perturbation, Vertical Wind, Cloud Water, and Rain Water to see the evolving weather signal more clearly than absolute background fields.");
+                    igTextWrapped("Cloud volume and rain shafts render the actual evolving weather in 3D, so you do not have to infer everything from slices.");
                     igTextDisabled("Current units");
                     igText("%s", FieldUnits(sim->fieldMode));
                     igTextDisabled("Statistics");
@@ -2199,6 +2421,10 @@ static bool RebuildGeneratedTerrain(AtmosphereSim *sim) {
         UnloadModel(sim->terrainModel);
         sim->terrainModel = (Model) { 0 };
     }
+    if (sim->terrainWallModel.meshCount > 0) {
+        UnloadModel(sim->terrainWallModel);
+        sim->terrainWallModel = (Model) { 0 };
+    }
     FreeTerrain(&sim->terrain);
 
     if (!GenerateProceduralTerrain(&sim->terrain, &sim->terrainGen)) {
@@ -2207,6 +2433,13 @@ static bool RebuildGeneratedTerrain(AtmosphereSim *sim) {
 
     sim->terrainModel = BuildTerrainModel(&sim->terrain, &sim->terrainGen);
     if (sim->terrainModel.meshCount == 0) {
+        FreeTerrain(&sim->terrain);
+        return false;
+    }
+    sim->terrainWallModel = BuildTerrainWallModel(&sim->terrain, &sim->terrainGen);
+    if (sim->terrainWallModel.meshCount == 0) {
+        UnloadModel(sim->terrainModel);
+        sim->terrainModel = (Model) { 0 };
         FreeTerrain(&sim->terrain);
         return false;
     }

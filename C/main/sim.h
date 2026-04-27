@@ -18,10 +18,10 @@
 #define ATM_Z 64
 #define ATM_Y 48
 
-#define DEFAULT_TIME_SCALE 240.0f
+#define DEFAULT_TIME_SCALE 360.0f
 #define SIM_FIXED_DT 0.5f
 #define SIM_MAX_CATCHUP 8.0f
-#define SIM_FRAME_BUDGET_SEC 0.006
+#define SIM_FRAME_BUDGET_SEC 0.010
 #define SLICE_UPDATE_RATE_HZ 20.0
 #define SLICE_TEX_SCALE 4
 #define PROJECTION_ITERATIONS 28
@@ -34,10 +34,10 @@
 #define GRAVITY_ACCEL 9.81f
 #define TOP_SPONGE_FRACTION 0.18f
 #define EDGE_RELAX_BAND 4
-#define AUTOCONVERSION_THRESHOLD 0.00045f
-#define AUTOCONVERSION_RATE 0.0012f
-#define ACCRETION_RATE 2.2f
-#define RAIN_EVAP_RATE 0.35f
+#define AUTOCONVERSION_THRESHOLD 0.00018f
+#define AUTOCONVERSION_RATE 0.0035f
+#define ACCRETION_RATE 3.6f
+#define RAIN_EVAP_RATE 0.28f
 #define CLOUD_DIFFUSION 0.10f
 #define VELOCITY_BLEND 0.10f
 
@@ -49,7 +49,9 @@
 
 typedef enum FieldMode {
     FIELD_TEMPERATURE = 0,
+    FIELD_TEMPERATURE_ANOMALY,
     FIELD_PRESSURE,
+    FIELD_PRESSURE_PERTURBATION,
     FIELD_REL_HUMIDITY,
     FIELD_DEWPOINT,
     FIELD_VAPOR,
@@ -104,6 +106,7 @@ typedef struct TerrainGenSettings {
 typedef struct AtmosphereSim {
     TerrainGrid terrain;
     Model terrainModel;
+    Model terrainWallModel;
 
     int nx;
     int nz;
@@ -186,6 +189,8 @@ typedef struct AtmosphereSim {
     bool showTerrain;
     bool showWireframe;
     bool showWindArrows;
+    bool showCloudVolume;
+    bool showRainShafts;
     bool paused;
     bool showUI;
     float terrainAlpha;

@@ -1,5 +1,156 @@
 #include "terrain.h"
 
+static const char *kTerrainVertexShader =
+    "#version 330\n"
+    "in vec3 vertexPosition;\n"
+    "in vec3 vertexNormal;\n"
+    "in vec2 vertexTexCoord;\n"
+    "in vec4 vertexColor;\n"
+    "uniform mat4 mvp;\n"
+    "uniform mat4 matModel;\n"
+    "uniform mat4 matNormal;\n"
+    "out vec3 fragPosition;\n"
+    "out vec3 fragNormal;\n"
+    "void main() {\n"
+    "    vec4 worldPos = matModel * vec4(vertexPosition, 1.0);\n"
+    "    fragPosition = worldPos.xyz;\n"
+    "    fragNormal = normalize((matNormal * vec4(vertexNormal, 0.0)).xyz);\n"
+    "    gl_Position = mvp * vec4(vertexPosition, 1.0);\n"
+    "}\n";
+
+static const char *kTerrainFragmentShader =
+    "#version 330\n"
+    "in vec3 fragPosition;\n"
+    "in vec3 fragNormal;\n"
+    "out vec4 finalColor;\n"
+    "uniform sampler2D texture0;\n"
+    "uniform vec3 uLightDir;\n"
+    "uniform vec3 uCameraPos;\n"
+    "uniform vec2 uTerrainSize;\n"
+    "uniform vec2 uTexelSize;\n"
+    "uniform float uMinHeight;\n"
+    "uniform float uMaxHeight;\n"
+    "uniform float uRockThreshold;\n"
+    "uniform float uAlpha;\n"
+    "#define PI 3.14159265358979\n"
+    "float clamp01(float x) { return clamp(x, 0.0, 1.0); }\n"
+    "vec2 hash(vec2 x) {\n"
+    "    const vec2 k = vec2(0.3183099, 0.3678794);\n"
+    "    x = x * k + k.yx;\n"
+    "    return -1.0 + 2.0 * fract(16.0 * k * fract(x.x * x.y * (x.x + x.y)));\n"
+    "}\n"
+    "vec3 noised(vec2 p) {\n"
+    "    vec2 i = floor(p);\n"
+    "    vec2 f = fract(p);\n"
+    "    vec2 u = f*f*f*(f*(f*6.0-15.0)+10.0);\n"
+    "    vec2 du = 30.0*f*f*(f*(f-2.0)+1.0);\n"
+    "    vec2 ga = hash(i + vec2(0.0, 0.0));\n"
+    "    vec2 gb = hash(i + vec2(1.0, 0.0));\n"
+    "    vec2 gc = hash(i + vec2(0.0, 1.0));\n"
+    "    vec2 gd = hash(i + vec2(1.0, 1.0));\n"
+    "    float va = dot(ga, f - vec2(0.0, 0.0));\n"
+    "    float vb = dot(gb, f - vec2(1.0, 0.0));\n"
+    "    float vc = dot(gc, f - vec2(0.0, 1.0));\n"
+    "    float vd = dot(gd, f - vec2(1.0, 1.0));\n"
+    "    float value = va + u.x*(vb - va) + u.y*(vc - va) + u.x*u.y*(va - vb - vc + vd);\n"
+    "    vec2 deriv = ga + u.x*(gb - ga) + u.y*(gc - ga) + u.x*u.y*(ga - gb - gc + gd) +\n"
+    "                 du * (u.yx*(va - vb - vc + vd) + vec2(vb, vc) - va);\n"
+    "    return vec3(value, deriv);\n"
+    "}\n"
+    "vec3 fbmDetail(vec2 p) {\n"
+    "    vec3 sum = vec3(0.0);\n"
+    "    float amp = 0.5;\n"
+    "    float freq = 1.0;\n"
+    "    for (int i = 0; i < 5; i++) {\n"
+    "        vec3 n = noised(p * freq);\n"
+    "        sum.x += n.x * amp;\n"
+    "        sum.yz += n.yz * amp * freq;\n"
+    "        amp *= 0.5;\n"
+    "        freq *= 2.02;\n"
+    "    }\n"
+    "    return sum;\n"
+    "}\n"
+    "vec3 Tonemap_ACES(vec3 x) {\n"
+    "    const float a = 2.51;\n"
+    "    const float b = 0.03;\n"
+    "    const float c = 2.43;\n"
+    "    const float d = 0.59;\n"
+    "    const float e = 0.14;\n"
+    "    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);\n"
+    "}\n"
+    "float decodeHeight(vec2 enc) {\n"
+    "    return (enc.r * 65280.0 + enc.g * 255.0) / 65535.0;\n"
+    "}\n"
+    "void main() {\n"
+    "    vec3 baseNormal = normalize(fragNormal);\n"
+    "    vec3 lightDir = normalize(uLightDir);\n"
+    "    vec3 viewDir = normalize(uCameraPos - fragPosition);\n"
+    "    float heightNorm = clamp01((fragPosition.y - uMinHeight) / max(uMaxHeight - uMinHeight, 0.0001));\n"
+    "    vec3 macroNoise = fbmDetail(fragPosition.xz * 0.038 + vec2(5.0, -9.0));\n"
+    "    vec3 detailNoise = fbmDetail(fragPosition.xz * 0.145 + vec2(31.0, -17.0));\n"
+    "    float breakup = clamp01(macroNoise.x * 0.5 + 0.5);\n"
+    "    float breakupFine = clamp01(detailNoise.x * 0.5 + 0.5);\n"
+    "    vec2 detailGrad = macroNoise.yz * 0.55 + detailNoise.yz * 0.12;\n"
+    "    vec3 n = normalize(vec3(baseNormal.x - detailGrad.x * 0.24,\n"
+    "                            max(0.28, baseNormal.y),\n"
+    "                            baseNormal.z - detailGrad.y * 0.24));\n"
+    "    float slope = 1.0 - clamp01(n.y);\n"
+    "    float cliffMask = smoothstep(uRockThreshold * 0.70, uRockThreshold + 0.18, slope + (breakupFine - 0.5) * 0.12);\n"
+    "    float shoreMask = 0.0;\n"
+    "    float grassMask = smoothstep(0.04, 0.30, heightNorm + breakup * 0.05)\n"
+    "                    * (1.0 - smoothstep(0.66, 0.92, heightNorm))\n"
+    "                    * smoothstep(0.76, 0.96, n.y + breakupFine * 0.08)\n"
+    "                    * (1.0 - cliffMask);\n"
+    "    float treeMask = grassMask * smoothstep(0.52, 0.78, breakupFine) * smoothstep(0.82, 0.97, n.y);\n"
+    "    float snowMask = 0.0;\n"
+    "    float drainageMask = smoothstep(0.80, 1.0, breakupFine)\n"
+    "                       * smoothstep(0.16, 0.62, heightNorm)\n"
+    "                       * (1.0 - cliffMask) * 0.22;\n"
+    "    vec3 cliffColor = vec3(0.22, 0.20, 0.20);\n"
+    "    vec3 dirtColor = vec3(0.60, 0.50, 0.40);\n"
+    "    vec3 treeColor = vec3(0.12, 0.26, 0.10);\n"
+    "    vec3 grass1 = vec3(0.15, 0.30, 0.10);\n"
+    "    vec3 grass2 = vec3(0.40, 0.50, 0.20);\n"
+    "    vec3 sandColor = vec3(0.80, 0.70, 0.60);\n"
+    "    vec3 snowColor = vec3(0.96, 0.97, 1.00);\n"
+    "    vec3 grassColor = mix(grass1, grass2, smoothstep(0.35, 0.70, heightNorm + breakup * 0.16));\n"
+    "    vec3 diffuse = mix(cliffColor, dirtColor, 1.0 - cliffMask);\n"
+    "    diffuse = mix(diffuse, sandColor, shoreMask * (1.0 - cliffMask));\n"
+    "    diffuse = mix(diffuse, grassColor, grassMask);\n"
+    "    diffuse = mix(diffuse, treeColor, treeMask * 0.58);\n"
+    "    diffuse = mix(diffuse, snowColor, snowMask);\n"
+    "    diffuse = mix(diffuse, vec3(0.66, 0.65, 0.60), drainageMask * 0.18);\n"
+    "    float cliffDetail = clamp01(detailNoise.x * 0.5 + 0.5);\n"
+    "    vec3 cliffVariation = mix(vec3(0.27, 0.25, 0.24), vec3(0.43, 0.39, 0.35), cliffDetail);\n"
+    "    cliffVariation *= 0.88 + breakupFine * 0.16;\n"
+    "    diffuse = mix(diffuse, cliffVariation, cliffMask * smoothstep(0.18, 0.68, slope));\n"
+    "    diffuse *= 1.0 + (breakup - 0.5) * 0.14;\n"
+    "    vec3 ambientColor = vec3(0.30, 0.50, 0.70) * 0.048;\n"
+    "    vec3 skyBounce = vec3(0.33, 0.46, 0.66) * (0.03 + 0.06 * clamp01(n.y));\n"
+    "    vec3 sunColor = vec3(1.0, 0.98, 0.95) * 0.92;\n"
+    "    float NoL = clamp01(dot(n, lightDir));\n"
+    "    vec3 halfDir = normalize(lightDir + viewDir);\n"
+    "    float NoH = clamp01(dot(n, halfDir));\n"
+    "    float specPow = mix(16.0, 34.0, (1.0 - cliffMask) * 0.08);\n"
+    "    float specular = pow(NoH, specPow) * 0.010 * NoL;\n"
+    "    float occlusion = clamp01(0.92 - slope * 0.55 + breakup * 0.18);\n"
+    "    float rim = pow(clamp01(1.0 - dot(viewDir, n)), 3.2) * 0.016;\n"
+    "    vec3 color = diffuse * ambientColor * PI * (0.70 + 0.30 * clamp01(n.y));\n"
+    "    color *= occlusion;\n"
+    "    color += diffuse * skyBounce;\n"
+    "    color += diffuse * sunColor * NoL * 0.20;\n"
+    "    color += diffuse * sunColor * (dot(n, lightDir * vec3(1.0, -1.0, 1.0)) * 0.5 + 0.5) * 0.008;\n"
+    "    color += sunColor * specular * 0.045;\n"
+    "    color += vec3(0.36, 0.50, 0.72) * rim;\n"
+    "    float dist = length(uCameraPos - fragPosition);\n"
+    "    vec3 fogColor = vec3(0.42, 0.49, 0.56);\n"
+    "    float fog = smoothstep(900.0, 1600.0, dist) * smoothstep(0.82, 0.98, heightNorm) * 0.012;\n"
+    "    color = mix(color, fogColor, clamp01(fog));\n"
+    "    color = Tonemap_ACES(color);\n"
+    "    color = pow(color, vec3(1.0 / 2.2));\n"
+    "    finalColor = vec4(color, uAlpha);\n"
+    "}\n";
+
 void FreeTerrain(TerrainGrid *terrain) {
     free(terrain->terrainY);
     free(terrain->terrainMeters);
@@ -341,24 +492,141 @@ bool GenerateProceduralTerrain(TerrainGrid *terrain, const TerrainGenSettings *s
     return true;
 }
 
-static Color TerrainColor(float heightNorm, float slope, float shade, float rockThreshold) {
-    Color lowGrass = (Color) { 58, 93, 54, 255 };
-    Color alpine = (Color) { 122, 130, 82, 255 };
-    Color warmRock = (Color) { 133, 118, 103, 255 };
-    Color coldRock = (Color) { 173, 171, 168, 255 };
-    Color snow = (Color) { 236, 242, 247, 255 };
-    Color base;
+static float TerrainSmoothRange(float edge0, float edge1, float value) {
+    if (fabsf(edge1 - edge0) <= 0.00001f) return (value >= edge1) ? 1.0f : 0.0f;
+    float t = Clamp((value - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+    return TerrainSmoothstep(t);
+}
 
-    if (heightNorm > 0.86f) base = LerpColor(coldRock, snow, NormalizeRange(heightNorm, 0.86f, 1.0f));
-    else if (slope > rockThreshold) base = LerpColor(warmRock, coldRock, NormalizeRange(slope, rockThreshold, 1.0f));
-    else if (heightNorm > 0.52f) base = LerpColor(alpine, warmRock, NormalizeRange(heightNorm, 0.52f, 0.86f));
-    else base = LerpColor(lowGrass, alpine, NormalizeRange(heightNorm, 0.18f, 0.52f));
+static Color TerrainColor(float heightNorm, float slope, float normalY, float shade, float rockThreshold, float worldX, float worldZ, int seed) {
+    Color cliffColor = (Color) { 56, 51, 51, 255 };
+    Color dirtColor = (Color) { 153, 128, 102, 255 };
+    Color grassColor1 = (Color) { 38, 76, 25, 255 };
+    Color grassColor2 = (Color) { 102, 128, 51, 255 };
+    Color sandColor = (Color) { 204, 179, 153, 255 };
 
-    float lit = 0.32f + 0.68f * shade;
-    base.r = (unsigned char)Clamp(base.r * lit, 0.0f, 255.0f);
-    base.g = (unsigned char)Clamp(base.g * lit, 0.0f, 255.0f);
-    base.b = (unsigned char)Clamp(base.b * lit, 0.0f, 255.0f);
+    float breakup = Clamp(0.5f + 0.5f * TerrainPerlin(worldX * 0.045f, worldZ * 0.045f, seed + 913), 0.0f, 1.0f);
+    float breakupFine = Clamp(0.5f + 0.5f * TerrainPerlin(worldX * 0.13f + 31.0f, worldZ * 0.13f - 17.0f, seed + 1777), 0.0f, 1.0f);
+    float cliffMask = TerrainSmoothRange(rockThreshold * 0.92f, rockThreshold + 0.10f, slope);
+    float shoreMask = 0.0f;
+    float grassMask = TerrainSmoothRange(0.05f, 0.28f, heightNorm + breakup * 0.04f) *
+                      (1.0f - TerrainSmoothRange(0.66f, 0.94f, heightNorm)) *
+                      TerrainSmoothRange(0.78f, 0.93f, normalY + breakup * 0.03f);
+    float drainageMask = TerrainSmoothRange(0.88f, 1.0f, breakupFine) *
+                         TerrainSmoothRange(0.18f, 0.68f, heightNorm) *
+                         (1.0f - cliffMask) * 0.12f;
+
+    Color grassMix = LerpColor(grassColor1, grassColor2, TerrainSmoothRange(0.24f, 0.78f, heightNorm + breakupFine * 0.25f));
+    Color base = LerpColor(cliffColor, dirtColor, 1.0f - cliffMask);
+    base = LerpColor(base, sandColor, shoreMask * (1.0f - cliffMask));
+    base = LerpColor(base, grassMix, grassMask);
+    base = LerpColor(base, (Color) { 160, 156, 145, 255 }, drainageMask * 0.10f);
+    base = LerpColor(base, (Color) { 59, 56, 54, 255 }, cliffMask * 0.35f);
+
+    float skyLight = 0.16f + 0.22f * Clamp(normalY, 0.0f, 1.0f);
+    float sunLight = 0.22f + 0.78f * shade;
+    float bounce = 0.04f + 0.10f * (1.0f - cliffMask) * (0.3f + 0.7f * heightNorm);
+
+    base.r = (unsigned char)Clamp((float)base.r * (skyLight * 0.60f + sunLight * 1.00f + bounce * 0.80f), 0.0f, 255.0f);
+    base.g = (unsigned char)Clamp((float)base.g * (skyLight * 0.78f + sunLight * 0.98f + bounce * 0.74f), 0.0f, 255.0f);
+    base.b = (unsigned char)Clamp((float)base.b * (skyLight * 1.08f + sunLight * 0.90f + bounce * 0.62f), 0.0f, 255.0f);
     return base;
+}
+
+static void ConfigureTerrainShader(Shader *shader, const TerrainGrid *terrain, const TerrainGenSettings *settings) {
+    if (shader == NULL || shader->id == 0) return;
+
+    shader->locs[SHADER_LOC_MAP_ALBEDO] = GetShaderLocation(*shader, "texture0");
+    int minLoc = GetShaderLocation(*shader, "uMinHeight");
+    int maxLoc = GetShaderLocation(*shader, "uMaxHeight");
+    int rockLoc = GetShaderLocation(*shader, "uRockThreshold");
+    int alphaLoc = GetShaderLocation(*shader, "uAlpha");
+    int terrainSizeLoc = GetShaderLocation(*shader, "uTerrainSize");
+    int texelSizeLoc = GetShaderLocation(*shader, "uTexelSize");
+
+    if (minLoc >= 0) SetShaderValue(*shader, minLoc, &terrain->minTerrainY, SHADER_UNIFORM_FLOAT);
+    if (maxLoc >= 0) SetShaderValue(*shader, maxLoc, &terrain->maxTerrainY, SHADER_UNIFORM_FLOAT);
+    if (rockLoc >= 0) {
+        float rockThreshold = (settings != NULL) ? settings->rockThreshold : 0.42f;
+        SetShaderValue(*shader, rockLoc, &rockThreshold, SHADER_UNIFORM_FLOAT);
+    }
+    if (terrainSizeLoc >= 0) {
+        float terrainSize[2] = { (float)(terrain->width - 1), (float)(terrain->height - 1) };
+        SetShaderValue(*shader, terrainSizeLoc, terrainSize, SHADER_UNIFORM_VEC2);
+    }
+    if (texelSizeLoc >= 0) {
+        float texelSize[2] = { 1.0f / (float)terrain->width, 1.0f / (float)terrain->height };
+        SetShaderValue(*shader, texelSizeLoc, texelSize, SHADER_UNIFORM_VEC2);
+    }
+    if (alphaLoc >= 0) {
+        float alpha = 1.0f;
+        SetShaderValue(*shader, alphaLoc, &alpha, SHADER_UNIFORM_FLOAT);
+    }
+}
+
+static Texture2D BuildTerrainHeightTexture(const TerrainGrid *terrain) {
+    int pixelCount = terrain->width * terrain->height;
+    Color *pixels = (Color *)MemAlloc((size_t)pixelCount * sizeof(Color));
+    if (pixels == NULL) return (Texture2D) { 0 };
+
+    float span = fmaxf(terrain->maxTerrainY - terrain->minTerrainY, 0.0001f);
+    for (int i = 0; i < pixelCount; i++) {
+        float normalized = Clamp((terrain->terrainY[i] - terrain->minTerrainY) / span, 0.0f, 1.0f);
+        unsigned int encoded = (unsigned int)lroundf(normalized * 65535.0f);
+        pixels[i] = (Color) {
+            (unsigned char)((encoded >> 8) & 0xFF),
+            (unsigned char)(encoded & 0xFF),
+            0,
+            255
+        };
+    }
+
+    Image image = {
+        .data = pixels,
+        .width = terrain->width,
+        .height = terrain->height,
+        .mipmaps = 1,
+        .format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8
+    };
+    Texture2D texture = LoadTextureFromImage(image);
+    MemFree(pixels);
+    return texture;
+}
+
+static Color TerrainWallColor(float heightNorm, float depthT) {
+    Color cliffDark = (Color) { 43, 39, 38, 255 };
+    Color cliffWarm = (Color) { 86, 74, 62, 255 };
+    Color rock = LerpColor(cliffDark, cliffWarm, Clamp(heightNorm * 0.55f + 0.10f, 0.0f, 1.0f));
+    return LerpColor(rock, (Color) { 23, 21, 22, 255 }, Clamp(depthT, 0.0f, 1.0f));
+}
+
+static void AppendWallQuad(Vector3 *vertices, Vector3 *normals, Color *colors, int *indices,
+                           int *vertexCursor, int *indexCursor,
+                           Vector3 v0, Vector3 v1, Vector3 v2, Vector3 v3, Vector3 normal,
+                           Color c0, Color c1, Color c2, Color c3) {
+    int base = *vertexCursor;
+    vertices[base + 0] = v0;
+    vertices[base + 1] = v1;
+    vertices[base + 2] = v2;
+    vertices[base + 3] = v3;
+    normals[base + 0] = normal;
+    normals[base + 1] = normal;
+    normals[base + 2] = normal;
+    normals[base + 3] = normal;
+    colors[base + 0] = c0;
+    colors[base + 1] = c1;
+    colors[base + 2] = c2;
+    colors[base + 3] = c3;
+
+    indices[*indexCursor + 0] = base + 0;
+    indices[*indexCursor + 1] = base + 1;
+    indices[*indexCursor + 2] = base + 2;
+    indices[*indexCursor + 3] = base + 0;
+    indices[*indexCursor + 4] = base + 2;
+    indices[*indexCursor + 5] = base + 3;
+
+    *vertexCursor += 4;
+    *indexCursor += 6;
 }
 
 Model BuildTerrainModel(const TerrainGrid *terrain, const TerrainGenSettings *settings) {
@@ -412,11 +680,13 @@ Model BuildTerrainModel(const TerrainGrid *terrain, const TerrainGenSettings *se
     const Vector3 lightDir = Vector3Normalize((Vector3) { 0.35f, 1.0f, 0.45f });
     for (int i = 0; i < vertexCount; i++) {
         normals[i] = Vector3Normalize(normals[i]);
-        float slope = 1.0f - Clamp(Vector3DotProduct(normals[i], (Vector3) { 0.0f, 1.0f, 0.0f }), 0.0f, 1.0f);
+        float normalY = Clamp(Vector3DotProduct(normals[i], (Vector3) { 0.0f, 1.0f, 0.0f }), 0.0f, 1.0f);
+        float slope = 1.0f - normalY;
         float shade = Clamp(Vector3DotProduct(normals[i], lightDir), 0.0f, 1.0f);
         float hNorm = NormalizeRange(vertices[i].y, terrain->minTerrainY, terrain->maxTerrainY);
         float rockThreshold = (settings != NULL) ? settings->rockThreshold : 0.58f;
-        colors[i] = TerrainColor(hNorm, slope, shade, rockThreshold);
+        int seed = (settings != NULL) ? settings->seed : 1337;
+        colors[i] = TerrainColor(hNorm, slope, normalY, shade, rockThreshold, vertices[i].x, vertices[i].z, seed);
     }
 
     Mesh mesh = { 0 };
@@ -459,5 +729,183 @@ Model BuildTerrainModel(const TerrainGrid *terrain, const TerrainGenSettings *se
     MemFree(normals);
     MemFree(colors);
     MemFree(indices);
-    return LoadModelFromMesh(mesh);
+    Model model = LoadModelFromMesh(mesh);
+    if (model.meshCount > 0) {
+        Texture2D heightTexture = BuildTerrainHeightTexture(terrain);
+        if (heightTexture.id != 0) {
+            model.materials[0].maps[MATERIAL_MAP_ALBEDO].texture = heightTexture;
+        }
+        Shader shader = LoadShaderFromMemory(kTerrainVertexShader, kTerrainFragmentShader);
+        if (shader.id != 0) {
+            ConfigureTerrainShader(&shader, terrain, settings);
+            model.materials[0].shader = shader;
+        }
+    }
+    return model;
+}
+
+Model BuildTerrainWallModel(const TerrainGrid *terrain, const TerrainGenSettings *settings) {
+    int segmentCount = (terrain->width - 1) * 2 + (terrain->height - 1) * 2;
+    int vertexCount = segmentCount * 4;
+    int indexCount = segmentCount * 6;
+    Vector3 *vertices = (Vector3 *)MemAlloc((size_t)vertexCount * sizeof(Vector3));
+    Vector3 *normals = (Vector3 *)MemAlloc((size_t)vertexCount * sizeof(Vector3));
+    Color *colors = (Color *)MemAlloc((size_t)vertexCount * sizeof(Color));
+    int *indices = (int *)MemAlloc((size_t)indexCount * sizeof(int));
+
+    if (!vertices || !normals || !colors || !indices || vertexCount > 65536) {
+        if (vertices) MemFree(vertices);
+        if (normals) MemFree(normals);
+        if (colors) MemFree(colors);
+        if (indices) MemFree(indices);
+        return (Model) { 0 };
+    }
+
+    float wallBottomY = terrain->minTerrainY - fmaxf(36.0f, (terrain->maxTerrainY - terrain->minTerrainY) * 0.85f);
+    int vCursor = 0;
+    int iCursor = 0;
+
+    for (int x = 0; x < terrain->width - 1; x++) {
+        int i0 = TerrainIndex(terrain, x, 0);
+        int i1 = TerrainIndex(terrain, x + 1, 0);
+        float h0 = terrain->terrainY[i0];
+        float h1 = terrain->terrainY[i1];
+        Color top0 = TerrainWallColor(NormalizeRange(h0, terrain->minTerrainY, terrain->maxTerrainY), 0.05f);
+        Color top1 = TerrainWallColor(NormalizeRange(h1, terrain->minTerrainY, terrain->maxTerrainY), 0.05f);
+        Color bottom0 = TerrainWallColor(NormalizeRange(h0, terrain->minTerrainY, terrain->maxTerrainY), 1.0f);
+        Color bottom1 = TerrainWallColor(NormalizeRange(h1, terrain->minTerrainY, terrain->maxTerrainY), 1.0f);
+        AppendWallQuad(vertices, normals, colors, indices, &vCursor, &iCursor,
+                       (Vector3) { (float)x, h0, 0.0f },
+                       (Vector3) { (float)(x + 1), h1, 0.0f },
+                       (Vector3) { (float)(x + 1), wallBottomY, 0.0f },
+                       (Vector3) { (float)x, wallBottomY, 0.0f },
+                       (Vector3) { 0.0f, 0.0f, -1.0f },
+                       top0, top1, bottom1, bottom0);
+    }
+
+    for (int z = 0; z < terrain->height - 1; z++) {
+        int i0 = TerrainIndex(terrain, terrain->width - 1, z);
+        int i1 = TerrainIndex(terrain, terrain->width - 1, z + 1);
+        float h0 = terrain->terrainY[i0];
+        float h1 = terrain->terrainY[i1];
+        Color top0 = TerrainWallColor(NormalizeRange(h0, terrain->minTerrainY, terrain->maxTerrainY), 0.05f);
+        Color top1 = TerrainWallColor(NormalizeRange(h1, terrain->minTerrainY, terrain->maxTerrainY), 0.05f);
+        Color bottom0 = TerrainWallColor(NormalizeRange(h0, terrain->minTerrainY, terrain->maxTerrainY), 1.0f);
+        Color bottom1 = TerrainWallColor(NormalizeRange(h1, terrain->minTerrainY, terrain->maxTerrainY), 1.0f);
+        AppendWallQuad(vertices, normals, colors, indices, &vCursor, &iCursor,
+                       (Vector3) { (float)(terrain->width - 1), h0, (float)z },
+                       (Vector3) { (float)(terrain->width - 1), h1, (float)(z + 1) },
+                       (Vector3) { (float)(terrain->width - 1), wallBottomY, (float)(z + 1) },
+                       (Vector3) { (float)(terrain->width - 1), wallBottomY, (float)z },
+                       (Vector3) { 1.0f, 0.0f, 0.0f },
+                       top0, top1, bottom1, bottom0);
+    }
+
+    for (int x = 0; x < terrain->width - 1; x++) {
+        int i0 = TerrainIndex(terrain, x, terrain->height - 1);
+        int i1 = TerrainIndex(terrain, x + 1, terrain->height - 1);
+        float h0 = terrain->terrainY[i0];
+        float h1 = terrain->terrainY[i1];
+        Color top0 = TerrainWallColor(NormalizeRange(h0, terrain->minTerrainY, terrain->maxTerrainY), 0.05f);
+        Color top1 = TerrainWallColor(NormalizeRange(h1, terrain->minTerrainY, terrain->maxTerrainY), 0.05f);
+        Color bottom0 = TerrainWallColor(NormalizeRange(h0, terrain->minTerrainY, terrain->maxTerrainY), 1.0f);
+        Color bottom1 = TerrainWallColor(NormalizeRange(h1, terrain->minTerrainY, terrain->maxTerrainY), 1.0f);
+        AppendWallQuad(vertices, normals, colors, indices, &vCursor, &iCursor,
+                       (Vector3) { (float)x, h0, (float)(terrain->height - 1) },
+                       (Vector3) { (float)x, wallBottomY, (float)(terrain->height - 1) },
+                       (Vector3) { (float)(x + 1), wallBottomY, (float)(terrain->height - 1) },
+                       (Vector3) { (float)(x + 1), h1, (float)(terrain->height - 1) },
+                       (Vector3) { 0.0f, 0.0f, 1.0f },
+                       top0, bottom0, bottom1, top1);
+    }
+
+    for (int z = 0; z < terrain->height - 1; z++) {
+        int i0 = TerrainIndex(terrain, 0, z);
+        int i1 = TerrainIndex(terrain, 0, z + 1);
+        float h0 = terrain->terrainY[i0];
+        float h1 = terrain->terrainY[i1];
+        Color top0 = TerrainWallColor(NormalizeRange(h0, terrain->minTerrainY, terrain->maxTerrainY), 0.05f);
+        Color top1 = TerrainWallColor(NormalizeRange(h1, terrain->minTerrainY, terrain->maxTerrainY), 0.05f);
+        Color bottom0 = TerrainWallColor(NormalizeRange(h0, terrain->minTerrainY, terrain->maxTerrainY), 1.0f);
+        Color bottom1 = TerrainWallColor(NormalizeRange(h1, terrain->minTerrainY, terrain->maxTerrainY), 1.0f);
+        AppendWallQuad(vertices, normals, colors, indices, &vCursor, &iCursor,
+                       (Vector3) { 0.0f, h0, (float)z },
+                       (Vector3) { 0.0f, wallBottomY, (float)z },
+                       (Vector3) { 0.0f, wallBottomY, (float)(z + 1) },
+                       (Vector3) { 0.0f, h1, (float)(z + 1) },
+                       (Vector3) { -1.0f, 0.0f, 0.0f },
+                       top0, bottom0, bottom1, top1);
+    }
+
+    Mesh mesh = { 0 };
+    mesh.vertexCount = vCursor;
+    mesh.triangleCount = iCursor / 3;
+    mesh.vertices = (float *)MemAlloc((size_t)vCursor * 3 * sizeof(float));
+    mesh.normals = (float *)MemAlloc((size_t)vCursor * 3 * sizeof(float));
+    mesh.colors = (unsigned char *)MemAlloc((size_t)vCursor * 4 * sizeof(unsigned char));
+    mesh.indices = (unsigned short *)MemAlloc((size_t)iCursor * sizeof(unsigned short));
+
+    if (!mesh.vertices || !mesh.normals || !mesh.colors || !mesh.indices) {
+        if (mesh.vertices) MemFree(mesh.vertices);
+        if (mesh.normals) MemFree(mesh.normals);
+        if (mesh.colors) MemFree(mesh.colors);
+        if (mesh.indices) MemFree(mesh.indices);
+        MemFree(vertices);
+        MemFree(normals);
+        MemFree(colors);
+        MemFree(indices);
+        return (Model) { 0 };
+    }
+
+    for (int i = 0; i < vCursor; i++) {
+        mesh.vertices[i * 3 + 0] = vertices[i].x;
+        mesh.vertices[i * 3 + 1] = vertices[i].y;
+        mesh.vertices[i * 3 + 2] = vertices[i].z;
+        mesh.normals[i * 3 + 0] = normals[i].x;
+        mesh.normals[i * 3 + 1] = normals[i].y;
+        mesh.normals[i * 3 + 2] = normals[i].z;
+        mesh.colors[i * 4 + 0] = colors[i].r;
+        mesh.colors[i * 4 + 1] = colors[i].g;
+        mesh.colors[i * 4 + 2] = colors[i].b;
+        mesh.colors[i * 4 + 3] = colors[i].a;
+    }
+    for (int i = 0; i < iCursor; i++) mesh.indices[i] = (unsigned short)indices[i];
+
+    UploadMesh(&mesh, true);
+
+    MemFree(vertices);
+    MemFree(normals);
+    MemFree(colors);
+    MemFree(indices);
+
+    Model model = LoadModelFromMesh(mesh);
+    if (model.meshCount > 0) {
+        Texture2D heightTexture = BuildTerrainHeightTexture(terrain);
+        if (heightTexture.id != 0) {
+            model.materials[0].maps[MATERIAL_MAP_ALBEDO].texture = heightTexture;
+        }
+        Shader shader = LoadShaderFromMemory(kTerrainVertexShader, kTerrainFragmentShader);
+        if (shader.id != 0) {
+            ConfigureTerrainShader(&shader, terrain, settings);
+            model.materials[0].shader = shader;
+        }
+    }
+    return model;
+}
+
+void Terrain_UpdateMaterial(Model *model, const TerrainGrid *terrain, const TerrainGenSettings *settings, Vector3 lightDir, Vector3 cameraPos, float alpha) {
+    (void)terrain;
+    (void)settings;
+    if (model == NULL || model->meshCount <= 0) return;
+
+    Shader shader = model->materials[0].shader;
+    if (shader.id == 0) return;
+
+    int lightLoc = GetShaderLocation(shader, "uLightDir");
+    int cameraLoc = GetShaderLocation(shader, "uCameraPos");
+    int alphaLoc = GetShaderLocation(shader, "uAlpha");
+
+    if (lightLoc >= 0) SetShaderValue(shader, lightLoc, &lightDir.x, SHADER_UNIFORM_VEC3);
+    if (cameraLoc >= 0) SetShaderValue(shader, cameraLoc, &cameraPos.x, SHADER_UNIFORM_VEC3);
+    if (alphaLoc >= 0) SetShaderValue(shader, alphaLoc, &alpha, SHADER_UNIFORM_FLOAT);
 }

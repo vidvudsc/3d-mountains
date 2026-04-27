@@ -9,7 +9,9 @@ int main(int argc, char **argv) {
     (void)argv;
     AtmosphereSim sim = { 0 };
 
+    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT);
     InitWindow(1360, 820, "Mountain Atmosphere Solver");
+    SetWindowMinSize(960, 600);
     SetTargetFPS(60);
 
     if (!CreateSimFromGeneratedTerrain(&sim)) {
@@ -91,15 +93,33 @@ int main(int argc, char **argv) {
         ClearBackground(SkyColor(&sim));
 
         BeginMode3D(camera);
-        if (sim.showTerrain) DrawModel(sim.terrainModel, (Vector3) { 0.0f, 0.0f, 0.0f }, 1.0f, Fade(WHITE, sim.terrainAlpha));
-        if (sim.showWireframe) DrawModelWires(sim.terrainModel, (Vector3) { 0.0f, 0.0f, 0.0f }, 1.0f, Fade(BLACK, 0.25f));
+        if (sim.showTerrain) {
+            Terrain_UpdateMaterial(&sim.terrainWallModel, &sim.terrain, &sim.terrainGen, sim.sunDir, camera.position, sim.terrainAlpha);
+            DrawModel(sim.terrainWallModel, (Vector3) { 0.0f, 0.0f, 0.0f }, 1.0f, WHITE);
+            Terrain_UpdateMaterial(&sim.terrainModel, &sim.terrain, &sim.terrainGen, sim.sunDir, camera.position, sim.terrainAlpha);
+            DrawModel(sim.terrainModel, (Vector3) { 0.0f, 0.0f, 0.0f }, 1.0f, WHITE);
+        }
+        if (sim.showWireframe) {
+            DrawModelWires(sim.terrainWallModel, (Vector3) { 0.0f, 0.0f, 0.0f }, 1.0f, Fade(BLACK, 0.22f));
+            DrawModelWires(sim.terrainModel, (Vector3) { 0.0f, 0.0f, 0.0f }, 1.0f, Fade(BLACK, 0.25f));
+        }
         DrawSlices3D(&sim, camera);
         EndMode3D();
 
         if (sim.paused) {
-            DrawRectangle(GetScreenWidth() / 2 - 62, 18, 124, 36, Fade(BLACK, 0.52f));
-            DrawRectangleLines(GetScreenWidth() / 2 - 62, 18, 124, 36, Fade(RAYWHITE, 0.18f));
-            DrawText("PAUSED", GetScreenWidth() / 2 - 30, 27, 20, ORANGE);
+            const char *pauseLabel = "PAUSED";
+            const int pauseFontSize = 20;
+            const int pauseBoxWidth = 124;
+            const int pauseBoxHeight = 36;
+            const int pauseBoxX = GetScreenWidth() / 2 - pauseBoxWidth / 2;
+            const int pauseBoxY = 18;
+            int pauseTextWidth = MeasureText(pauseLabel, pauseFontSize);
+            int pauseTextX = pauseBoxX + (pauseBoxWidth - pauseTextWidth) / 2;
+            int pauseTextY = pauseBoxY + (pauseBoxHeight - pauseFontSize) / 2;
+
+            DrawRectangle(pauseBoxX, pauseBoxY, pauseBoxWidth, pauseBoxHeight, Fade(BLACK, 0.52f));
+            DrawRectangleLines(pauseBoxX, pauseBoxY, pauseBoxWidth, pauseBoxHeight, Fade(RAYWHITE, 0.18f));
+            DrawText(pauseLabel, pauseTextX, pauseTextY, pauseFontSize, ORANGE);
         }
 
         FieldMode prevFieldMode = sim.fieldMode;
